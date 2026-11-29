@@ -590,7 +590,7 @@ func TestReadBackfillsOlderVisibleHistoryWhenFastPageHasMore(t *testing.T) {
 	}
 }
 
-func TestReadRejectsOversizedFallbackHistory(t *testing.T) {
+func TestReadReturnsContentWhenFallbackHitsPageLimit(t *testing.T) {
 	pageRequests := 0
 	client, _ := newReadTestClient(t, func(endpoint string, args json.RawMessage) any {
 		switch endpoint {
@@ -608,11 +608,12 @@ func TestReadRejectsOversizedFallbackHistory(t *testing.T) {
 				if _, err := fmt.Sscanf(string(rawBefore), "%d", &before); err != nil {
 					t.Errorf("解析 beforeSeq %s: %v", rawBefore, err)
 				}
-				if want := 500 - (pageRequests-1)*10; before != want {
+				if want := 500 - (pageRequests - 1); before != want {
 					t.Errorf("第 %d 页 beforeSeq = %d，期望 %d", pageRequests, before, want)
 				}
 			}
-			seq := 500 - pageRequests*10
+			// 每页只前进 1 个序号，保证追满上限时序号仍为正数。
+			seq := 500 - pageRequests
 			return map[string]any{
 				"records": []json.RawMessage{userEvent(t, seq, "user", textBlock(fmt.Sprintf("m%d", seq)))},
 				"hasMore": true,
@@ -623,15 +624,17 @@ func TestReadRejectsOversizedFallbackHistory(t *testing.T) {
 		}
 	})
 
-	_, err := client.Read(context.Background(), "session-1")
-	if !errors.Is(err, errHistoryTooLarge) {
-		t.Fatalf("超过 16 页仍有更早历史应返回 errHistoryTooLarge，实际 %v", err)
+	// 达到追读上限时返回已投影的内容，而不是让 /con 完全不可用：
+	// 工具调用密集的会话里可见消息稀疏，为凑满 100 条无限追读会放大延迟和失败面。
+	text, err := client.Read(context.Background(), "session-1")
+	if err != nil {
+		t.Fatalf("达到页数上限时应返回已读取内容，实际错误 %v", err)
 	}
-	if !strings.Contains(err.Error(), "历史过大") {
-		t.Errorf("错误信息应说明历史过大: %v", err)
+	if !strings.Contains(text, "用户：m") {
+		t.Fatalf("返回内容缺少投影后的消息：%q", text)
 	}
-	if pageRequests != 16 {
-		t.Fatalf("降级页请求数 = %d，期望 16", pageRequests)
+	if pageRequests != readFallbackMaxPages {
+		t.Fatalf("降级页请求数 = %d，期望 %d", pageRequests, readFallbackMaxPages)
 	}
 }
 
@@ -674,4 +677,56 @@ func TestReadRejectsMigrationOrMissingCut(t *testing.T) {
 // utf16Length 返回字符串按 UTF-16 代码单元计的长度。
 func utf16Length(text string) int {
 	return len(utf16.Encode([]rune(text)))
+}
+
+// TestReadReturnsSparseVisibleHistoryWithinPageLimit 验证工具调用密集、
+// 可见消息稀疏的会话仍能读出正文。
+//
+// 回归用例：dsh 的 maxMessages 按原始事件计数，一条用户消息可能夹带几十条
+// 工具事件；若只按页数硬性报错，这类会话的 /con 会完全不可用。
+func TestReadReturnsSparseVisibleHistoryWithinPageLimit(t *testing.T) {
+	client, _ := newReadTestClient(t, func(endpoint string, args json.RawMessage) any {
+		switch endpoint {
+		case "session/projections":
+			return map[string]any{"kind": "sequenced", "asOfSeq": 3000, "values": map[string]any{}}
+		case "session/page":
+			request := decodePageRequest(t, args)
+			before := 3000
+			if rawBefore, ok := request["beforeSeq"]; ok {
+				if _, err := fmt.Sscanf(string(rawBefore), "%d", &before); err != nil {
+					t.Errorf("解析 beforeSeq %s: %v", rawBefore, err)
+				}
+			}
+			// 每页 32 条原始记录里只有 1 条可见用户消息，其余是不可见的工具事件。
+			records := make([]json.RawMessage, 0, 32)
+			records = append(records, userEvent(t, before-31, "user",
+				textBlock(fmt.Sprintf("m%d", before-31))))
+			for offset := 0; offset < 31; offset++ {
+				records = append(records, invisibleEvent(t, before-offset-1))
+			}
+			return map[string]any{"records": records, "hasMore": true}
+		default:
+			t.Errorf("意外的 endpoint %q", endpoint)
+			return map[string]any{}
+		}
+	})
+
+	text, err := client.Read(context.Background(), "session-1")
+	if err != nil {
+		t.Fatalf("可见消息稀疏时不应报错，实际 %v", err)
+	}
+	if !strings.Contains(text, "用户：m") {
+		t.Fatalf("返回内容缺少投影后的消息：%q", text)
+	}
+}
+
+// invisibleEvent 构造一条投影时会被丢弃的事件记录，用于模拟工具调用密集的数据。
+func invisibleEvent(t *testing.T, seq int) json.RawMessage {
+	t.Helper()
+	raw := fmt.Sprintf(`{"event":{"seq":%d,"type":"tool/result","data":{"output":"x"}}}`, seq)
+	var record json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		t.Fatalf("构造不可见事件失败：%v", err)
+	}
+	return record
 }

@@ -203,8 +203,12 @@ const (
 	readFastMaxMessages = 100
 	// readFallbackMaxMessages 是降级分页时单页的消息上限。
 	readFallbackMaxMessages = 32
-	// readFallbackMaxPages 限制降级分页最多向更早历史追读的页数，与参考实现一致。
-	readFallbackMaxPages = 16
+	// readFallbackMaxPages 限制降级分页最多向更早历史追读的页数。
+	//
+	// dsh 的 maxMessages 按原始事件计数，而工具调用密集的会话里一条用户消息
+	// 可能对应几十条事件；16 页（512 条事件）常常凑不满 100 条可见消息，因此
+	// 放宽到 64 页（2048 条事件）。达到该上限时返回已投影的内容而不是报错。
+	readFallbackMaxPages = 64
 	// readTargetMessages 是最终展示窗口的消息条数，追读满该数量即可停止。
 	readTargetMessages = 100
 )
@@ -212,7 +216,8 @@ const (
 var (
 	// errHistoryUnavailable 表示会话尚未完成顺序投影，无法只读访问历史。
 	errHistoryUnavailable = errors.New("dsh 历史暂不可读，请在原生界面完成初始化或迁移")
-	// errHistoryTooLarge 表示历史超过读取预算；调用方不得展示半截正文。
+	// errHistoryTooLarge 表示分页无法安全解析（格式无效、游标未推进或单页超限）；
+	// 达到追读页数上限不属于此错误，那种情况会返回已投影的正文。
 	errHistoryTooLarge = errors.New("dsh 历史过大，无法读取")
 	// errPageMalformed 表示 session/page 返回值缺少分页字段。
 	errPageMalformed = errors.New("dsh 历史分页格式无效")
@@ -344,8 +349,11 @@ func isPageFallbackError(err error) bool {
 
 // readFallback 从切点向上按 32 条一页追读，直到历史读完或已覆盖最近 100 条消息。
 //
-// 最多追读 16 页；任何无法确认完整性的分页结果都返回 errHistoryTooLarge，
-// 避免把半截历史当成完整正文展示。页面按从新到旧收集，投影前再恢复为时间顺序。
+// 最多追读 readFallbackMaxPages 页；达到上限时返回已收集并投影的正文，而不是
+// 报错——工具调用密集的会话可见消息稀疏，为凑满窗口无限追读会放大延迟和失败面。
+// 只有在无法安全解析分页（格式无效、游标未推进、单页超限）时返回 errHistoryTooLarge，
+// 此时不能确定已读范围，展开展示可能误导用户。页面按从新到旧收集，投影前再恢复
+// 为时间顺序。
 func (c *Client) readFallback(ctx context.Context, sessionID string, throughSeq int64) (string, error) {
 	var newestFirst [][]json.RawMessage
 	var beforeSeq *uint64
@@ -387,12 +395,15 @@ func (c *Client) readFallback(ctx context.Context, sessionID string, throughSeq 
 		if count >= readTargetMessages {
 			return projectPages(newestFirst)
 		}
+		// 达到追读上限仍不足 100 条可见消息：返回已投影的内容。
+		// 工具调用密集的会话里可见消息稀疏，为凑满窗口无限追读会放大延迟和
+		// 失败面；展示已取得的最新内容比让 /con 完全不可用更有价值。
 		if pageIndex == readFallbackMaxPages-1 {
-			return "", fmt.Errorf("%w: 超过 %d 页仍未读完", errHistoryTooLarge, readFallbackMaxPages)
+			return projectPages(newestFirst)
 		}
 		beforeSeq = &first
 	}
-	return "", errHistoryTooLarge
+	return projectPages(newestFirst)
 }
 
 // firstRecordSeq 返回一页记录中的最小事件序号，用于计算下一页的 beforeSeq。
