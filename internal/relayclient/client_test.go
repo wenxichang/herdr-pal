@@ -401,11 +401,16 @@ func TestClientStrictTLSDoesNotTrustAutoTestCertificate(t *testing.T) {
 	if err := client.SetExecutor(executor); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	if err := client.Run(ctx); err == nil {
-		t.Fatal("Run() should end with context timeout")
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- client.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() = %v, want context cancellation", err)
+		}
+	}()
+	eventuallyClient(t, func() bool { return strings.Contains(logs.String(), "error_type=tls") })
 	if hub.Catalog().HasMachine("user-a", "home-mac") {
 		t.Fatal("strict TLS client unexpectedly connected")
 	}

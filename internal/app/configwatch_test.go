@@ -66,7 +66,7 @@ func (u *fakeConfigUpdater) callCount() int {
 	return u.calls
 }
 
-// writeWatchConfig 在 dir 下写入内容固定的客户端配置并返回路径。
+// writeWatchConfig 在 dir 下原子替换完整的客户端配置并返回路径。
 func writeWatchConfig(t *testing.T, dir, dshURL string, includeUnavailable bool) string {
 	t.Helper()
 	path := filepath.Join(dir, "config.json")
@@ -78,8 +78,12 @@ func writeWatchConfig(t *testing.T, dir, dshURL string, includeUnavailable bool)
 			`"dsh":{"url":%q,"home":"/tmp/dsh-home","variant":"web","include_unavailable":%t}}`,
 		watchTestRelayKey(), dshURL, includeUnavailable,
 	)
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+	temporaryPath := path + ".tmp"
+	if err := os.WriteFile(temporaryPath, []byte(raw), 0o600); err != nil {
 		t.Fatalf("写入测试配置失败：%v", err)
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		t.Fatalf("替换测试配置失败：%v", err)
 	}
 	return path
 }
