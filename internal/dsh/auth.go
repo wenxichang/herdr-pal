@@ -29,6 +29,10 @@ const (
 	// cookieVersion 是 Cookie value 的固定前缀；其他版本失败关闭。
 	cookieVersion    = "v1"
 	cookieNamePrefix = "dsh-auth-"
+	// browserNonceBytes 与 dsh 的 BROWSER_NONCE_BYTES 一致，nonce 必须是 16 字节。
+	browserNonceBytes = 16
+	// deviceNonceLabel 是派生固定设备 nonce 的 HMAC 标签。
+	deviceNonceLabel = "herdr-pal/device-nonce\x00"
 )
 
 var (
@@ -60,6 +64,21 @@ type cookiePayload struct {
 	Authority string `json:"authority"`
 	IssuedAt  int64  `json:"issuedAt"`
 	ExpiresAt int64  `json:"expiresAt"`
+	// Nonce 固定由认证密钥与 authority 派生，使每次签发的 Cookie 都归到同一台 dsh 设备。
+	Nonce string `json:"nonce"`
+}
+
+// deviceNonce 由认证密钥与 authority 派生固定的 16 字节 nonce（base64url 无填充）。
+//
+// dsh 以 HMAC-SHA256(secret, ".../browser-login\0"+authority+"\0"+nonce) 计算设备指纹；
+// 载荷缺少 nonce 时退回用 Cookie 签名派生 legacy-nonce，而每个 RPC 都会重签 Cookie，
+// 签名随 issuedAt 变化，导致每次调用都被算成一台新设备。这里由密钥派生固定值，
+// 既不需要额外存储，也不会进入日志或错误信息。
+func deviceNonce(secret []byte, authority string) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(deviceNonceLabel))
+	mac.Write([]byte(authority))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:browserNonceBytes])
 }
 
 // cookieForCredentials 读取 path 指向的 dsh 认证记录，并生成绑定 authority、
@@ -83,6 +102,7 @@ func cookieForCredentials(path, authority string, now time.Time) (string, error)
 		Authority: authority,
 		IssuedAt:  issuedAt,
 		ExpiresAt: issuedAt + cookieLifetime.Milliseconds(),
+		Nonce:     deviceNonce(secret, authority),
 	})
 	if err != nil {
 		return "", errors.New("生成 dsh 认证载荷失败")

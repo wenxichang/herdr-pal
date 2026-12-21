@@ -99,8 +99,9 @@ func TestCookieIsBoundToAuthorityAndExpiry(t *testing.T) {
 		t.Fatalf("解码 Cookie 载荷: %v", err)
 	}
 	wantPayload := fmt.Sprintf(
-		`{"version":1,"authority":%q,"issuedAt":%d,"expiresAt":%d}`,
+		`{"version":1,"authority":%q,"issuedAt":%d,"expiresAt":%d,"nonce":%q}`,
 		testCookieAuthority, testCookieNowMs, testCookieNowMs+300000,
+		deviceNonce(secret, testCookieAuthority),
 	)
 	if string(payloadJSON) != wantPayload {
 		t.Fatalf("Cookie 载荷错误: got %s want %s", payloadJSON, wantPayload)
@@ -110,6 +111,7 @@ func TestCookieIsBoundToAuthorityAndExpiry(t *testing.T) {
 		Authority string `json:"authority"`
 		IssuedAt  int64  `json:"issuedAt"`
 		ExpiresAt int64  `json:"expiresAt"`
+		Nonce     string `json:"nonce"`
 	}
 	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
 		t.Fatalf("解析 Cookie 载荷: %v", err)
@@ -118,12 +120,72 @@ func TestCookieIsBoundToAuthorityAndExpiry(t *testing.T) {
 		payload.IssuedAt != testCookieNowMs || payload.ExpiresAt != testCookieNowMs+300000 {
 		t.Fatalf("Cookie 载荷字段错误: %+v", payload)
 	}
+	if payload.Nonce != deviceNonce(secret, testCookieAuthority) {
+		t.Fatalf("Cookie nonce 错误: got %q want %q", payload.Nonce, deviceNonce(secret, testCookieAuthority))
+	}
 
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(parts[1]))
 	wantSignature := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if parts[2] != wantSignature {
 		t.Fatal("Cookie 签名与认证密钥不匹配")
+	}
+}
+
+func TestCookieNonceKeepsOneDeviceAcrossIssuance(t *testing.T) {
+	secret, encoded := testZeroSecret()
+	path := writeTestCredential(t, testCredentialYAML(encoded), 0o600)
+
+	nonceOf := func(t *testing.T, authority string, now time.Time) string {
+		t.Helper()
+		cookie, err := cookieForCredentials(path, authority, now)
+		if err != nil {
+			t.Fatalf("生成 Cookie: %v", err)
+		}
+		_, value, ok := strings.Cut(cookie, "=")
+		if !ok {
+			t.Fatalf("Cookie 缺少 name=value 分隔符: %q", cookie)
+		}
+		parts := strings.Split(value, ".")
+		if len(parts) != 3 || parts[0] != "v1" {
+			t.Fatalf("Cookie 值格式错误: %q", value)
+		}
+		payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			t.Fatalf("解码 Cookie 载荷: %v", err)
+		}
+		var payload struct {
+			Nonce string `json:"nonce"`
+		}
+		if err := json.Unmarshal(payloadJSON, &payload); err != nil {
+			t.Fatalf("解析 Cookie 载荷: %v", err)
+		}
+		return payload.Nonce
+	}
+
+	first := nonceOf(t, testCookieAuthority, time.UnixMilli(testCookieNowMs))
+	second := nonceOf(t, testCookieAuthority, time.UnixMilli(testCookieNowMs+60000))
+	if first == "" {
+		t.Fatal("Cookie 载荷缺少 nonce")
+	}
+	if first != second {
+		t.Fatalf("同一 authority 在不同签发时间应归到同一台设备: %q != %q", first, second)
+	}
+	if first != deviceNonce(secret, testCookieAuthority) {
+		t.Fatal("nonce 应由认证密钥与 authority 派生")
+	}
+
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(first)
+	if err != nil {
+		t.Fatalf("nonce 必须是无填充 base64url: %v", err)
+	}
+	if len(decoded) != browserNonceBytes {
+		t.Fatalf("nonce 长度应为 %d 字节, got %d", browserNonceBytes, len(decoded))
+	}
+
+	other := nonceOf(t, "127.0.0.1:3081", time.UnixMilli(testCookieNowMs))
+	if other == first {
+		t.Fatal("不同 authority 应派生不同 nonce")
 	}
 }
 
